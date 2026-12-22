@@ -6,6 +6,7 @@
 
 #![forbid(unsafe_code)]
 
+mod cache;
 pub mod client;
 pub mod error;
 pub mod parse;

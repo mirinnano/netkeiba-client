@@ -1,5 +1,6 @@
 //! HTTP での取得。リクエストの間隔はここで守る。
 
+use crate::cache::PageCache;
 use crate::error::{Error, Result};
 use crate::parse;
 use crate::types::{
@@ -9,6 +10,7 @@ use crate::types::{
 use encoding_rs::EUC_JP;
 use reqwest::header::ACCEPT_LANGUAGE;
 use reqwest::StatusCode;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex;
@@ -22,6 +24,7 @@ const DEFAULT_JRA_BASE: &str = "https://race.netkeiba.com";
 const DEFAULT_NAR_BASE: &str = "https://nar.netkeiba.com";
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(20);
 const DEFAULT_MIN_INTERVAL: Duration = Duration::from_secs(1);
+const DEFAULT_COOL_DOWN: Duration = Duration::from_secs(600);
 
 /// [`Client`] の設定を組み立てる。
 #[derive(Debug, Clone)]
@@ -29,6 +32,8 @@ pub struct ClientBuilder {
     user_agent: String,
     timeout: Duration,
     min_interval: Duration,
+    cool_down: Duration,
+    cache: Option<PageCache>,
     jra_base: String,
     nar_base: String,
 }
@@ -39,6 +44,8 @@ impl Default for ClientBuilder {
             user_agent: DEFAULT_USER_AGENT.to_string(),
             timeout: DEFAULT_TIMEOUT,
             min_interval: DEFAULT_MIN_INTERVAL,
+            cool_down: DEFAULT_COOL_DOWN,
+            cache: None,
             jra_base: DEFAULT_JRA_BASE.to_string(),
             nar_base: DEFAULT_NAR_BASE.to_string(),
         }
@@ -63,6 +70,25 @@ impl ClientBuilder {
     /// 同じ [`Client`] のクローンや同時の呼び出しも、この間隔を共有する。
     pub fn min_interval(mut self, interval: Duration) -> Self {
         self.min_interval = interval;
+        self
+    }
+
+    /// 断られた（403・429）あと、送るのを止める時間。既定は 10 分。
+    ///
+    /// その間の呼び出しは、通信せずに `Error::CoolingDown` を返す。
+    pub fn cool_down(mut self, duration: Duration) -> Self {
+        self.cool_down = duration;
+        self
+    }
+
+    /// 取ったページを `dir` に保存し、`ttl` のあいだは通信せずに使い回す。既定では保存しない。
+    ///
+    /// 保存したページは私的に使う範囲にとどめ、公開しないこと。
+    pub fn cache(mut self, dir: impl Into<PathBuf>, ttl: Duration) -> Self {
+        self.cache = Some(PageCache {
+            dir: dir.into(),
+            ttl,
+        });
         self
     }
 
@@ -91,7 +117,10 @@ impl ClientBuilder {
                 jra_base: normalize_base(&self.jra_base)?,
                 nar_base: normalize_base(&self.nar_base)?,
                 min_interval: self.min_interval,
+                cool_down: self.cool_down,
+                cache: self.cache,
                 last_start: Mutex::new(None),
+                blocked_until: std::sync::Mutex::new(None),
             }),
         })
     }
@@ -109,8 +138,12 @@ struct Inner {
     jra_base: String,
     nar_base: String,
     min_interval: Duration,
-    /// 直前のリクエストを始めた時刻。ロックを持ったまま待つので、同時の呼び出しも間隔を守る。
+    cool_down: Duration,
+    cache: Option<PageCache>,
+    /// ロックを持ったまま待つので、同時の呼び出しも間隔を守る。
     last_start: Mutex<Option<Instant>>,
+    /// 断られたあと、送ってよくなる時刻。順番待ちの間にも書けるよう、上のロックとは分ける。
+    blocked_until: std::sync::Mutex<Option<Instant>>,
 }
 
 impl Client {
@@ -344,18 +377,47 @@ impl Client {
     }
 
     /// 次のリクエストを送ってよい時刻まで待つ。前回の開始時刻からの間隔を守る。
-    async fn wait_turn(&self) {
+    /// 断られてから間もないときは、待たずに `CoolingDown` を返す。
+    async fn wait_turn(&self) -> Result<()> {
+        self.check_cool_down()?;
         let mut last = self.inner.last_start.lock().await;
         if let Some(prev) = *last {
             tokio::time::sleep_until(prev + self.inner.min_interval).await;
         }
+        // 待っている間に、ほかの呼び出しが断られたかもしれない
+        self.check_cool_down()?;
         *last = Some(Instant::now());
+        Ok(())
+    }
+
+    fn check_cool_down(&self) -> Result<()> {
+        let until = *self.blocked_until();
+        let left = until.map_or(Duration::ZERO, |t| {
+            t.saturating_duration_since(Instant::now())
+        });
+        if left.is_zero() {
+            Ok(())
+        } else {
+            Err(Error::CoolingDown { retry_after: left })
+        }
+    }
+
+    fn blocked_until(&self) -> std::sync::MutexGuard<'_, Option<Instant>> {
+        self.inner
+            .blocked_until
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// 本文を取る。404 は `NotFound`、それ以外の失敗ステータスは `HttpStatus`。
     /// 本文は UTF-8 として読めればそのまま、読めなければ EUC-JP として読む。
     async fn get_text(&self, url: &str) -> Result<String> {
-        self.wait_turn().await;
+        if let Some(cache) = &self.inner.cache {
+            if let Some(text) = cache.read(url)? {
+                return Ok(text);
+            }
+        }
+        self.wait_turn().await?;
         let resp = self
             .inner
             .http
@@ -373,6 +435,9 @@ impl Client {
                 what: url.to_string(),
             });
         }
+        if status == StatusCode::FORBIDDEN || status == StatusCode::TOO_MANY_REQUESTS {
+            *self.blocked_until() = Some(Instant::now() + self.inner.cool_down);
+        }
         if !status.is_success() {
             return Err(Error::HttpStatus {
                 status: status.as_u16(),
@@ -383,7 +448,11 @@ impl Client {
             url: url.to_string(),
             source,
         })?;
-        Ok(decode_body(&bytes))
+        let text = decode_body(&bytes);
+        if let Some(cache) = &self.inner.cache {
+            cache.write(url, &text)?;
+        }
+        Ok(text)
     }
 }
 

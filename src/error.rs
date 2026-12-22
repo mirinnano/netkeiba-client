@@ -18,6 +18,16 @@ pub enum Error {
     /// 404 以外の、成功でない HTTP ステータス。
     #[error("HTTP ステータス {status} ({url})")]
     HttpStatus { status: u16, url: String },
+    /// 直前に断られた（403・429）ため、まだ送らない。残り時間が過ぎてから試す。
+    #[error("断られたため、あと {} 秒は送りません", retry_after.as_secs())]
+    CoolingDown { retry_after: std::time::Duration },
+    /// ページの保存・読み出しの失敗。
+    #[error("保存したページを扱えません ({path}): {source}")]
+    Cache {
+        path: String,
+        #[source]
+        source: std::io::Error,
+    },
     /// ページやデータが存在しない（HTTP 404 のとき）。
     #[error("見つかりません: {what}")]
     NotFound { what: String },

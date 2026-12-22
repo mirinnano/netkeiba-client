@@ -264,3 +264,102 @@ async fn bad_base_url_is_a_config_error() {
         .unwrap_err();
     assert!(matches!(err, Error::Config(_)), "got {err:?}");
 }
+
+fn refusing(status: u16) -> common::TestServer {
+    serve(vec![Route::raw("/", status, "text/plain", Vec::new())])
+}
+
+#[tokio::test]
+async fn after_a_refusal_nothing_is_sent_until_the_cool_down_ends() {
+    for status in [403, 429] {
+        let server = refusing(status);
+        let client = Client::builder()
+            .jra_base_url(&server.base)
+            .min_interval(Duration::ZERO)
+            .cool_down(Duration::from_millis(300))
+            .build()
+            .unwrap();
+        let get = |c: Client| async move { c.race_list("20261108", Organizer::Jra).await };
+        let first = get(client.clone()).await.unwrap_err();
+        assert!(matches!(first, Error::HttpStatus { status: s, .. } if s == status));
+        let second = get(client.clone()).await.unwrap_err();
+        assert!(matches!(second, Error::CoolingDown { .. }), "{second:?}");
+        assert_eq!(server.log.lock().unwrap().len(), 1);
+
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        get(client).await.unwrap_err();
+        assert_eq!(server.log.lock().unwrap().len(), 2, "時間が過ぎれば送る");
+    }
+}
+
+#[tokio::test]
+async fn calls_already_waiting_for_their_turn_also_stop_after_a_refusal() {
+    let server = refusing(403);
+    let client = Client::builder()
+        .jra_base_url(&server.base)
+        .min_interval(Duration::from_millis(200))
+        .build()
+        .unwrap();
+    let get = || client.race_list("20261108", Organizer::Jra);
+    let _ = tokio::join!(get(), get(), get(), get());
+    assert_eq!(server.log.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_server_error_does_not_start_the_cool_down() {
+    let server = refusing(500);
+    let client = client_for(&server);
+    for _ in 0..2 {
+        let err = client
+            .race_list("20261108", Organizer::Jra)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::HttpStatus { status: 500, .. }));
+    }
+}
+
+#[tokio::test]
+async fn cached_pages_are_reused_until_they_expire_and_failures_are_not_cached() {
+    let dir = std::env::temp_dir().join(format!("netkeiba-client-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let server = serve(vec![Route::html("/top/race_list_sub", RACE_LIST)]);
+    let with_ttl = |ms| {
+        Client::builder()
+            .jra_base_url(&server.base)
+            .min_interval(Duration::ZERO)
+            .cache(&dir, Duration::from_millis(ms))
+            .build()
+            .unwrap()
+    };
+    let hits = || server.log.lock().unwrap().len();
+
+    let a = with_ttl(60_000)
+        .race_list("20261108", Organizer::Jra)
+        .await
+        .unwrap();
+    let b = with_ttl(60_000)
+        .race_list("20261108", Organizer::Jra)
+        .await
+        .unwrap();
+    assert_eq!(hits(), 1, "作り直したクライアントでも使い回す");
+    assert_eq!(a[0].races[0].race_id, b[0].races[0].race_id);
+    with_ttl(60_000)
+        .race_list("20261109", Organizer::Jra)
+        .await
+        .unwrap();
+    assert_eq!(hits(), 2, "別の日は別のページ");
+    with_ttl(0)
+        .race_list("20261108", Organizer::Jra)
+        .await
+        .unwrap();
+    assert_eq!(hits(), 3, "期限切れなら取り直す");
+
+    for _ in 0..2 {
+        with_ttl(60_000)
+            .race_result("202605010101")
+            .await
+            .unwrap_err();
+    }
+    assert_eq!(hits(), 5, "404 は保存しない");
+    let _ = std::fs::remove_dir_all(&dir);
+}

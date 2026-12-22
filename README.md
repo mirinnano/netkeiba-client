@@ -48,6 +48,23 @@ cargo run --example race -- 202605010101
 `race` は複数のページを取るため、完了まで数秒かかることがあります。
 間隔は `Client::builder().min_interval(...)` で変えられますが、短くしないことを推奨します。
 
+## 断られたとき
+
+403 か 429 が返ると、10 分間は通信せず、`Error::CoolingDown` を返します。時間は `cool_down(...)` で変えられます。
+
+## ページの使い回し
+
+`Client::builder().cache("pages", Duration::from_secs(60))` とすると、取ったページを保存し、期限内は通信しません。オッズも同じ期限で古くなるので、発走前は短くしてください。
+
+## コマンド
+
+結果を JSON で標準出力に書きます。
+
+```sh
+cargo run --bin netkeiba -- races 20261227
+cargo run --bin netkeiba -- race 202606050811 --cache pages
+```
+
 ## 注意
 
 - 非公式のライブラリです。このライブラリはスクレイピングを許可するものではありません。

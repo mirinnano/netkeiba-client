@@ -1,0 +1,20 @@
+[package]
+name = "netkeiba-client"
+version = "0.1.0"
+edition = "2021"
+description = "非公式の netkeiba クライアント（出馬表・オッズ・結果の取得と解析）"
+publish = false
+readme = "README.md"
+
+[dependencies]
+encoding_rs = "0.8.44"
+regex = "1.13.1"
+reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls"] }
+scraper = "0.20.0"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+thiserror = "2.0.21"
+tokio = { version = "1.54.1", features = ["macros", "sync", "time"] }
+
+[dev-dependencies]
+tokio = { version = "1.54.1", features = ["rt", "macros"] }
